@@ -1,16 +1,29 @@
 import asyncio
 import html
 import imaplib
+import json
 import logging
 import os
 import re
+import socket
+from datetime import timezone
 from email import message_from_bytes, policy
+from zoneinfo import ZoneInfo
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    BotCommand,
+    BusinessConnection,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 logging.basicConfig(level=logging.INFO)
 
@@ -70,8 +83,32 @@ def format_message(raw: bytes) -> str:
     return text[:MAX_LEN]
 
 
+class IMAP4_SSL_IPv4(imaplib.IMAP4_SSL):
+    """IMAP-подключение только по IPv4 (на части хостингов IPv6 недоступен: Errno 101)."""
+
+    def _create_socket(self, timeout=None):
+        sock = None
+        last_error = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(
+            self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+        ):
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(timeout or 30)
+                sock.connect(sa)
+                break
+            except OSError as e:
+                last_error = e
+                if sock:
+                    sock.close()
+                sock = None
+        if sock is None:
+            raise last_error or OSError("Не удалось подключиться к почтовому серверу")
+        return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+
+
 def connect() -> imaplib.IMAP4_SSL:
-    m = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    m = IMAP4_SSL_IPv4(IMAP_HOST, IMAP_PORT)
     m.login(YANDEX_EMAIL, YANDEX_APP_PASSWORD)
     m.select("INBOX", readonly=True)
     return m
@@ -134,6 +171,401 @@ async def mail_loop(bot: Bot) -> None:
             logging.exception("Ошибка при проверке почты")
 
 
+# ---------------------------------------------------------------------------
+# Запись переписок через Telegram Business («Чат-боты» в настройках Telegram)
+# ---------------------------------------------------------------------------
+
+DATA_DIR = os.getenv("DATA_DIR", "data")
+CHATS_DIR = os.path.join(DATA_DIR, "chats")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+IGNORE_CHAT_IDS = {777000}  # служебный аккаунт Telegram
+MAX_PENDING = 200  # сколько сообщений помнить, пока вы не ответили на вопрос
+
+try:
+    LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Moscow"))
+except Exception:
+    LOCAL_TZ = timezone.utc
+
+os.makedirs(CHATS_DIR, exist_ok=True)
+
+LABELS = {
+    "photo": "[фото]",
+    "video": "[видео]",
+    "voice": "[голосовое]",
+    "video_note": "[кружок]",
+    "audio": "[аудио]",
+    "document": "[файл]",
+    "sticker": "[стикер]",
+    "animation": "[гифка]",
+    "contact": "[контакт]",
+    "location": "[геолокация]",
+    "venue": "[место]",
+    "poll": "[опрос]",
+}
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        data.setdefault("chats", {})
+        return data
+    except Exception:
+        return {"chats": {}}
+
+
+state = load_state()  # chats: {chat_id: {name, username, status: pending|on|off, file}}
+pending: dict = {}  # chat_id -> строки, пока владелец не ответил «да/нет»
+conn_cache: dict = {}  # business_connection_id -> принадлежит ли владельцу
+
+
+def save_state() -> None:
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def make_filename(name: str, chat_id: str) -> str:
+    safe = re.sub(r"[^\w\-]+", "_", name or "", flags=re.UNICODE).strip("_")[:40] or "chat"
+    return f"{safe}_{chat_id}.txt"
+
+
+def chat_path(chat_id: str) -> str:
+    return os.path.join(CHATS_DIR, state["chats"][chat_id]["file"])
+
+
+def describe(m: Message) -> str:
+    ct = getattr(m.content_type, "value", m.content_type)
+    text = m.text or m.caption or ""
+    if ct == "text":
+        return text
+    label = LABELS.get(ct, f"[{ct}]")
+    if ct == "document" and m.document and m.document.file_name:
+        label = f"[файл: {m.document.file_name}]"
+    elif ct == "sticker" and m.sticker and m.sticker.emoji:
+        label = f"[стикер {m.sticker.emoji}]"
+    return f"{label} {text}".strip()
+
+
+def make_line(m: Message, info: dict, edited: bool = False) -> str:
+    moment = (m.edit_date if edited and m.edit_date else m.date).astimezone(LOCAL_TZ)
+    is_partner = m.from_user is not None and m.from_user.id == m.chat.id
+    who = info["name"] if is_partner else "Я"
+    mark = " (изменено)" if edited else ""
+    body = describe(m).replace("\n", "\n    ")
+    return f"[{moment:%d.%m.%Y %H:%M}] {who}{mark}: {body}"
+
+
+def write_line(chat_id: str, line: str) -> None:
+    info = state["chats"][chat_id]
+    path = chat_path(chat_id)
+    is_new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8") as f:
+        if is_new:
+            f.write(f"Переписка с {info['name']} (id {chat_id})\n\n")
+        f.write(line + "\n")
+
+
+def set_recording(chat_id: str, on: bool) -> None:
+    state["chats"][chat_id]["status"] = "on" if on else "off"
+    lines = pending.pop(chat_id, [])
+    if on:
+        for line in lines:
+            write_line(chat_id, line)
+    save_state()
+
+
+def is_owner(message: Message) -> bool:
+    return bool(OWNER_ID and message.from_user and str(message.from_user.id) == OWNER_ID)
+
+
+async def is_owner_connection(bot: Bot, connection_id) -> bool:
+    """Принимаем сообщения только из бизнес-аккаунта владельца бота."""
+    if not connection_id or not OWNER_ID:
+        return False
+    if connection_id in conn_cache:
+        return conn_cache[connection_id]
+    try:
+        conn = await bot.get_business_connection(connection_id)
+    except Exception:
+        logging.exception("Не удалось получить бизнес-подключение")
+        return False
+    ok = str(conn.user.id) == OWNER_ID
+    conn_cache[connection_id] = ok
+    return ok
+
+
+async def send_and_delete(bot: Bot, chat_id: str) -> str:
+    """Отправляет файл переписки владельцу и после успешной отправки удаляет его с сервера.
+
+    Возвращает: "ok", "none" (файла нет) или "error" (файл остался на сервере).
+    """
+    info = state["chats"].get(chat_id)
+    if info is None:
+        return "none"
+    path = chat_path(chat_id)
+    if not os.path.exists(path):
+        return "none"
+
+    # Переименовываем, чтобы новые сообщения во время отправки не потерялись:
+    # они попадут в новый файл.
+    tmp = path + ".sending"
+    os.replace(path, tmp)
+    try:
+        await bot.send_document(int(OWNER_ID), FSInputFile(tmp, filename=info["file"]))
+    except Exception:
+        logging.exception("Не удалось отправить файл переписки")
+        # возвращаем файл на место вместе с сообщениями, пришедшими за это время
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    extra = f.read()
+                if extra.startswith("Переписка с"):
+                    extra = extra.split("\n\n", 1)[-1]
+                with open(tmp, "a", encoding="utf-8") as f:
+                    f.write(extra)
+            os.replace(tmp, path)
+        except Exception:
+            logging.exception("Не удалось вернуть файл на место")
+        return "error"
+
+    os.remove(tmp)
+    return "ok"
+
+
+async def download_chat(bot: Bot, chat_id: str) -> None:
+    result = await send_and_delete(bot, chat_id)
+    name = html.escape(state["chats"][chat_id]["name"]) if chat_id in state["chats"] else chat_id
+    if result == "ok":
+        text = (
+            f"✅ Файл переписки с <b>{name}</b> отправлен и удалён с сервера.\n"
+            "Если запись включена, новые сообщения пойдут в новый файл."
+        )
+    elif result == "none":
+        text = f"Файла переписки с <b>{name}</b> пока нет: сообщения ещё не записаны."
+    else:
+        text = "⚠️ Не удалось отправить файл. Он остался на сервере, попробуйте ещё раз."
+    await bot.send_message(int(OWNER_ID), text)
+
+
+async def ask_to_record(bot: Bot, chat_id: str, info: dict) -> None:
+    username = f" (@{html.escape(info['username'])})" if info.get("username") else ""
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Да, записывать", callback_data=f"rec:yes:{chat_id}"),
+                InlineKeyboardButton(text="❌ Нет", callback_data=f"rec:no:{chat_id}"),
+            ]
+        ]
+    )
+    try:
+        await bot.send_message(
+            int(OWNER_ID),
+            f"💬 Вам написал(а) <b>{html.escape(info['name'])}</b>{username}.\n\n"
+            "Начать записывать переписку с этим человеком в текстовый файл?",
+            reply_markup=kb,
+        )
+    except Exception:
+        logging.exception("Не удалось отправить вопрос о записи")
+
+
+async def handle_business_message(m: Message, bot: Bot, edited: bool) -> None:
+    if not await is_owner_connection(bot, m.business_connection_id):
+        return
+    if m.chat.type != "private" or m.chat.id in IGNORE_CHAT_IDS:
+        return
+
+    chat_id = str(m.chat.id)
+    is_partner = m.from_user is not None and m.from_user.id == m.chat.id
+    info = state["chats"].get(chat_id)
+
+    if info is None:
+        # новый чат: спрашиваем один раз, когда человек написал первым
+        if not is_partner or m.from_user.is_bot or edited:
+            return
+        name = m.chat.full_name or f"id {chat_id}"
+        info = {
+            "name": name,
+            "username": m.chat.username or "",
+            "status": "pending",
+            "file": make_filename(name, chat_id),
+        }
+        state["chats"][chat_id] = info
+        pending[chat_id] = []
+        save_state()
+        await ask_to_record(bot, chat_id, info)
+    else:
+        if is_partner:
+            name = m.chat.full_name or info["name"]
+            if name != info["name"]:
+                info["name"] = name
+                save_state()
+        if info["status"] == "pending" and chat_id not in pending:
+            # бот перезапускался, пока вопрос висел без ответа
+            pending[chat_id] = []
+            await ask_to_record(bot, chat_id, info)
+
+    status = info["status"]
+    if status == "on":
+        write_line(chat_id, make_line(m, info, edited))
+    elif status == "pending":
+        buf = pending.setdefault(chat_id, [])
+        if len(buf) < MAX_PENDING:
+            buf.append(make_line(m, info, edited))
+    # status == "off": ничего не пишем и больше не спрашиваем
+
+
+def chats_text() -> str:
+    if not state["chats"]:
+        return (
+            "Пока нет ни одного чата. Они появятся здесь, когда вам напишет человек "
+            "(должен быть подключён Telegram Business)."
+        )
+    lines = ["Ваши чаты. Нажмите на кнопку, чтобы включить или выключить запись. 📥 — скачать файл (после скачивания он удалится с сервера).\n"]
+    for chat_id, info in list(state["chats"].items())[-50:]:
+        mark = {"on": "🔴 пишу", "off": "⚪ не пишу", "pending": "❓ ждёт ответа"}.get(info["status"], "")
+        lines.append(f"• {html.escape(info['name'])} — <code>{chat_id}</code> — {mark}")
+    return "\n".join(lines)
+
+
+def chats_keyboard() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for chat_id, info in list(state["chats"].items())[-50:]:
+        title = ("⏹ Остановить" if info["status"] == "on" else "▶️ Записывать") + f": {info['name']}"
+        kb.row(
+            InlineKeyboardButton(text=title[:50], callback_data=f"tog:{chat_id}"),
+            InlineKeyboardButton(text="📥", callback_data=f"exp:{chat_id}"),
+        )
+    return kb.as_markup()
+
+
+def register_chat_logger(dp: Dispatcher) -> None:
+    @dp.business_connection()
+    async def on_business_connection(conn: BusinessConnection, bot: Bot):
+        if not OWNER_ID or str(conn.user.id) != OWNER_ID:
+            return
+        conn_cache[conn.id] = True
+        if getattr(conn, "is_enabled", True):
+            text = (
+                "✅ Бот подключён к вашему аккаунту Telegram Business.\n"
+                "Когда вам напишет человек, я спрошу, записывать ли переписку. Список чатов: /chats"
+            )
+        else:
+            text = "⚠️ Бот отключён от Telegram Business, запись переписок остановлена."
+        await bot.send_message(int(OWNER_ID), text)
+
+    @dp.business_message()
+    async def on_business_message(m: Message, bot: Bot):
+        await handle_business_message(m, bot, edited=False)
+
+    @dp.edited_business_message()
+    async def on_edited_business_message(m: Message, bot: Bot):
+        await handle_business_message(m, bot, edited=True)
+
+    @dp.callback_query(F.data.startswith("rec:"))
+    async def on_rec(c: CallbackQuery):
+        if str(c.from_user.id) != OWNER_ID:
+            await c.answer()
+            return
+        _, action, chat_id = c.data.split(":", 2)
+        info = state["chats"].get(chat_id)
+        if info is None:
+            await c.answer("Чат не найден", show_alert=True)
+            return
+        name = html.escape(info["name"])
+        if action == "yes":
+            set_recording(chat_id, True)
+            text = f"✅ Записываю переписку с <b>{name}</b>.\nОстановить: /chats"
+        else:
+            set_recording(chat_id, False)
+            text = f"🚫 Не записываю переписку с <b>{name}</b>. Больше не буду спрашивать.\nВключить вручную: /chats"
+        try:
+            await c.message.edit_text(text)
+        except Exception:
+            await c.message.answer(text)
+        await c.answer()
+
+    @dp.callback_query(F.data.startswith("tog:"))
+    async def on_toggle(c: CallbackQuery):
+        if str(c.from_user.id) != OWNER_ID:
+            await c.answer()
+            return
+        chat_id = c.data.split(":", 1)[1]
+        info = state["chats"].get(chat_id)
+        if info is None:
+            await c.answer("Чат не найден", show_alert=True)
+            return
+        turn_on = info["status"] != "on"
+        set_recording(chat_id, turn_on)
+        try:
+            await c.message.edit_text(chats_text(), reply_markup=chats_keyboard())
+        except Exception:
+            pass
+        await c.answer("Запись включена" if turn_on else "Запись выключена")
+
+    @dp.callback_query(F.data.startswith("exp:"))
+    async def on_export(c: CallbackQuery, bot: Bot):
+        if str(c.from_user.id) != OWNER_ID:
+            await c.answer()
+            return
+        chat_id = c.data.split(":", 1)[1]
+        await c.answer("Отправляю файл…")
+        await download_chat(bot, chat_id)
+
+    @dp.message(Command("chats"))
+    async def cmd_chats(message: Message):
+        if not is_owner(message):
+            return
+        await message.answer(chats_text(), reply_markup=chats_keyboard() if state["chats"] else None)
+
+    @dp.message(Command("record"))
+    async def cmd_record(message: Message, command: CommandObject):
+        if not is_owner(message):
+            return
+        arg = (command.args or "").strip()
+        if not arg:
+            await message.answer(
+                "Выберите чат кнопкой ниже или напишите: /record ID_чата\n\n" + chats_text(),
+                reply_markup=chats_keyboard() if state["chats"] else None,
+            )
+            return
+        if not arg.isdigit():
+            await message.answer("ID чата состоит из цифр. Пример: /record 123456789")
+            return
+        info = state["chats"].get(arg)
+        if info is None:
+            info = {"name": f"id {arg}", "username": "", "status": "off", "file": make_filename("", arg)}
+            state["chats"][arg] = info
+        set_recording(arg, True)
+        await message.answer(f"✅ Запись переписки с <b>{html.escape(info['name'])}</b> включена.")
+
+    @dp.message(Command("download"))
+    async def cmd_download(message: Message, command: CommandObject, bot: Bot):
+        if not is_owner(message):
+            return
+        arg = (command.args or "").strip()
+        if arg not in state["chats"]:
+            await message.answer(
+                "Нажмите 📥 рядом с нужным чатом или напишите: /download ID_чата\n\n" + chats_text(),
+                reply_markup=chats_keyboard() if state["chats"] else None,
+            )
+            return
+        await download_chat(bot, arg)
+
+    @dp.message(Command("stop"))
+    async def cmd_stop(message: Message, command: CommandObject):
+        if not is_owner(message):
+            return
+        arg = (command.args or "").strip()
+        info = state["chats"].get(arg)
+        if info is None:
+            await message.answer("Укажите ID чата из списка /chats. Пример: /stop 123456789")
+            return
+        set_recording(arg, False)
+        await message.answer(f"⏹ Запись переписки с <b>{html.escape(info['name'])}</b> остановлена.")
+
+
 async def main() -> None:
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
@@ -147,9 +579,27 @@ async def main() -> None:
                 "Впишите его в переменную OWNER_ID и перезапустите бота."
             )
         elif str(user_id) == OWNER_ID:
-            await message.answer("Бот работает. Новые письма приходят сюда.")
+            await message.answer(
+                "Бот работает. Новые письма приходят сюда.\n"
+                "Запись переписок: /chats"
+            )
         else:
             await message.answer("Это приватный бот.")
+
+    register_chat_logger(dp)
+
+    if OWNER_ID:
+        try:
+            await bot.set_my_commands(
+                [
+                    BotCommand(command="chats", description="Чаты и запись переписок"),
+                    BotCommand(command="download", description="Скачать файл: /download ID"),
+                    BotCommand(command="record", description="Включить запись: /record ID"),
+                    BotCommand(command="stop", description="Выключить запись: /stop ID"),
+                ]
+            )
+        except Exception:
+            logging.exception("Не удалось задать команды бота")
 
     if OWNER_ID and YANDEX_EMAIL and YANDEX_APP_PASSWORD:
         asyncio.create_task(mail_loop(bot))
