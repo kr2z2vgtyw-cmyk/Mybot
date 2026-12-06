@@ -702,7 +702,9 @@ def _is_one_time(message) -> bool:
 
 
 def _one_time_key(message):
-    return (message.business_connection_id, message.chat.id)
+    # business_connection_id может быть None в части апдейтов,
+    # поэтому ключ строим только по chat_id.
+    return message.chat.id
 
 
 def _pop_one_time(key):
@@ -824,7 +826,10 @@ async def _flush_one_time(bot, key) -> None:
     """Отправляет владельцу всё, что накопилось как одноразовое медиа в этом чате."""
     items = _pop_one_time(key)
     for item in items:
-        header = f"{_format_sender(item['sender'])} отправил(а) временное сообщение, сохраняю его:"
+        header = (
+            f"{_format_sender(item['sender'])} отправил(а) медиа "
+            f"(сохранено по вашему ответу):"
+        )
         try:
             await bot.send_message(int(OWNER_ID), header)
         except Exception:
@@ -880,19 +885,55 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
         return
 
     if str(message.from_user.id) == str(OWNER_ID):
-        # Это не правки собеседника, но именно так срабатывает сохранение одноразовых
-        # медиа: любое ваше сообщение в этом чате «вытаскивает» то, что накопилось.
         if not edited:
             pending_count = len(_ONE_TIME_PENDING.get(_one_time_key(message), []))
             logging.info(
-                "Сообщение от владельца в chat_id=%s: в очереди одноразовых медиа — %s шт.",
+                "Ответ владельца в chat_id=%s: в очереди медиа — %s шт.",
                 message.chat.id,
                 pending_count,
             )
+
+            # 1) Если ответ сделан реплаем на медиа — пересылаем именно его.
+            rt = message.reply_to_message
+            if rt is not None:
+                media_type, file_id = _media_info(rt)
+                if media_type is None and rt.photo:
+                    media_type, file_id = "photo", rt.photo[-1].file_id
+                if file_id:
+                    rt_user = rt.from_user
+                    sender = {
+                        "name": (rt_user.full_name if rt_user else None) or "Собеседник",
+                        "username": rt_user.username if rt_user else None,
+                        "user_id": rt_user.id if rt_user else rt.chat.id,
+                    }
+                    header = (
+                        f"{_format_sender(sender)} — временное сообщение "
+                        "(сохранено по вашему ответу):"
+                    )
+                    try:
+                        await bot.send_message(int(OWNER_ID), header)
+                    except Exception:
+                        logging.exception("Не удалось отправить заголовок")
+                    sent = await _send_cached_media(
+                        bot, media_type, file_id, rt.caption or ""
+                    )
+                    if not sent:
+                        try:
+                            await bot.send_message(
+                                int(OWNER_ID),
+                                "⚠️ Вложение не удалось переслать "
+                                "(file_id мог устареть).",
+                            )
+                        except Exception:
+                            pass
+
+            # 2) Плюс сбрасываем всё, что накопилось в очереди по этому чату.
             await _flush_one_time(bot, _one_time_key(message))
         return
 
-    if not edited and _is_one_time(message):
+    # Bot API не отдаёт признак «временности» для business-сообщений,
+    # поэтому складываем в очередь ЛЮБОЕ медиа от собеседника.
+    if not edited:
         media_type, file_id = _media_info(message)
         if media_type is None and message.photo:
             media_type, file_id = "photo", message.photo[-1].file_id
@@ -904,6 +945,7 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                     "file_id": file_id,
                     "caption": message.caption or "",
                     "ts": time.time(),
+                    "message_id": message.message_id,
                     "sender": {
                         "name": name,
                         "username": message.from_user.username,
@@ -912,7 +954,7 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                 }
             )
             logging.info(
-                "Одноразовое медиа поймано: chat_id=%s message_id=%s type=%s",
+                "Медиа в очередь: chat_id=%s message_id=%s type=%s",
                 message.chat.id,
                 message.message_id,
                 media_type,
