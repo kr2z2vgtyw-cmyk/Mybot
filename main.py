@@ -606,6 +606,12 @@ async def main() -> None:
         except Exception:
             logging.exception("Не удалось задать команды бота")
 
+    if OWNER_ID:
+        try:
+            await bot.send_message(int(OWNER_ID), f"🔧 Бот запущен. BUILD_TAG={BUILD_TAG}")
+        except Exception:
+            logging.exception("Не удалось отправить сообщение о версии сборки")
+
     if OWNER_ID and YANDEX_EMAIL and YANDEX_APP_PASSWORD:
         asyncio.create_task(mail_loop(bot))
     else:
