@@ -841,13 +841,25 @@ async def _flush_one_time(bot, key) -> None:
 
 
 async def _handle_business_message_with_mirror(message, bot, edited: bool) -> None:
+    content_type = getattr(message.content_type, "value", str(message.content_type))
     logging.info(
-        "Business update: edited=%s chat_id=%s message_id=%s from=%s",
+        "Business update: edited=%s chat_id=%s message_id=%s from=%s content_type=%s owner_id=%s",
         edited,
         message.chat.id,
         message.message_id,
         message.from_user.id if message.from_user else None,
+        content_type,
+        OWNER_ID,
     )
+    # Диагностика без каких-либо условий и ранних выходов: смотрим на АБСОЛЮТНО
+    # любое сообщение, чтобы понять, доходит ли вообще медиа и как оно размечено.
+    # Уберите этот блок, когда разберёмся.
+    if content_type != "text":
+        try:
+            dump = message.model_dump(exclude_none=True)
+        except Exception as dump_error:
+            dump = f"<не удалось сериализовать: {dump_error}>"
+        logging.info("RAW не-текстовое сообщение (диагностика): %s", dump)
 
     # Сначала выполняется вся исходная логика main(4).py.
     # Ошибка в ней не должна блокировать уведомления о правках.
@@ -871,21 +883,14 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
         # Это не правки собеседника, но именно так срабатывает сохранение одноразовых
         # медиа: любое ваше сообщение в этом чате «вытаскивает» то, что накопилось.
         if not edited:
+            pending_count = len(_ONE_TIME_PENDING.get(_one_time_key(message), []))
+            logging.info(
+                "Сообщение от владельца в chat_id=%s: в очереди одноразовых медиа — %s шт.",
+                message.chat.id,
+                pending_count,
+            )
             await _flush_one_time(bot, _one_time_key(message))
         return
-
-    if not edited:
-        media_type, file_id = _media_info(message)
-        if media_type is None and message.photo:
-            media_type, file_id = "photo", message.photo[-1].file_id
-        if media_type:
-            # Временная диагностика: смотрим, что реально приходит для медиа-сообщений,
-            # включая возможные признаки одноразовости. Уберите этот лог, когда разберёмся.
-            try:
-                dump = message.model_dump(exclude_none=True)
-            except Exception:
-                dump = "<не удалось сериализовать>"
-            logging.info("RAW медиа-сообщение (для диагностики): %s", dump)
 
     if not edited and _is_one_time(message):
         media_type, file_id = _media_info(message)
