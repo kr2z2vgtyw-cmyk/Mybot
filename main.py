@@ -567,7 +567,11 @@ def register_chat_logger(dp: Dispatcher) -> None:
         await message.answer(f"⏹ Запись переписки с <b>{html.escape(info['name'])}</b> остановлена.")
 
 
+BUILD_TAG = "one-time-media-debug-2026-12-06"
+
+
 async def main() -> None:
+    logging.info("Запуск бота. BUILD_TAG=%s", BUILD_TAG)
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
 
