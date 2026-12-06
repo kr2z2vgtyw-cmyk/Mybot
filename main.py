@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import imaplib
 import json
 import logging
@@ -17,6 +18,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     BusinessConnection,
     CallbackQuery,
     FSInputFile,
@@ -567,11 +569,16 @@ def register_chat_logger(dp: Dispatcher) -> None:
         await message.answer(f"⏹ Запись переписки с <b>{html.escape(info['name'])}</b> остановлена.")
 
 
-BUILD_TAG = "one-time-media-debug-2026-12-06"
+BUILD_TAG = "one-time-media-byte-cache-2026-12-06"
 
 
 async def main() -> None:
-    logging.info("Запуск бота. BUILD_TAG=%s", BUILD_TAG)
+    logging.info(
+        "Запуск бота. BUILD_TAG=%s MAX_CACHED_MEDIA_MB=%s MAX_TOTAL_CACHED_MEDIA_MB=%s",
+        BUILD_TAG,
+        os.getenv("MAX_CACHED_MEDIA_MB", "20"),
+        os.getenv("MAX_TOTAL_CACHED_MEDIA_MB", "100"),
+    )
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
 
@@ -713,6 +720,33 @@ def _pop_one_time(key):
     return items
 
 
+def _trim_one_time_cache() -> None:
+    """Ограничивает общий объём байтового кэша, удаляя самые старые вложения."""
+    limit = int(os.getenv("MAX_TOTAL_CACHED_MEDIA_MB", "100")) * 1024 * 1024
+    while True:
+        total = sum(len(item.get("data") or b"") for items in _ONE_TIME_PENDING.values() for item in items)
+        if total <= limit:
+            return
+        oldest_key = None
+        oldest_index = None
+        oldest_ts = float("inf")
+        for key, items in _ONE_TIME_PENDING.items():
+            for index, item in enumerate(items):
+                if item.get("data") and item.get("ts", 0) < oldest_ts:
+                    oldest_key, oldest_index, oldest_ts = key, index, item.get("ts", 0)
+        if oldest_key is None:
+            return
+        removed = _ONE_TIME_PENDING[oldest_key].pop(oldest_index)
+        logging.warning(
+            "Кэш медиа очищен по общему лимиту %s MB: chat_id=%s message_id=%s",
+            os.getenv("MAX_TOTAL_CACHED_MEDIA_MB", "100"),
+            oldest_key,
+            removed.get("message_id"),
+        )
+        if not _ONE_TIME_PENDING[oldest_key]:
+            _ONE_TIME_PENDING.pop(oldest_key, None)
+
+
 def _media_info(message):
     """Возвращает (тип, file_id) для медиа-сообщения или (None, None)."""
     content_type = getattr(message.content_type, "value", str(message.content_type))
@@ -725,32 +759,91 @@ def _media_info(message):
     return None, None
 
 
-async def _send_cached_media(bot, media_type, file_id, caption=""):
-    """Пересылает владельцу сохранённое медиа по file_id. Возвращает True/False."""
+async def _download_media_bytes(bot, file_id: str):
+    """Скачивает файл через Bot API и возвращает (bytes, file_path).
+
+    Важно: это не обходит ограничения Telegram. Если Bot API не отдаёт файл
+    (например, для SelfDestructingPhoto), функция вернёт None и запишет причину.
+    """
+    if not file_id:
+        return None
+    max_bytes = int(os.getenv("MAX_CACHED_MEDIA_MB", "20")) * 1024 * 1024
+    try:
+        tg_file = await bot.get_file(file_id)
+        if not tg_file or not tg_file.file_path:
+            logging.warning("getFile не вернул file_path для media file_id=%s", file_id[:24])
+            return None
+        if tg_file.file_size is not None and tg_file.file_size > max_bytes:
+            logging.warning(
+                "Медиа превышает лимит кэша: %s байт (лимит %s)",
+                tg_file.file_size, max_bytes,
+            )
+            return None
+
+        buffer = io.BytesIO()
+        await bot.download_file(tg_file.file_path, destination=buffer)
+        data = buffer.getvalue()
+        if not data:
+            logging.warning("Скачанный файл пустой: %s", tg_file.file_path)
+            return None
+        if len(data) > max_bytes:
+            logging.warning(
+                "Скачанный файл превышает лимит кэша: %s байт (лимит %s)",
+                len(data), max_bytes,
+            )
+            return None
+        return data
+    except Exception as error:
+        logging.warning(
+            "Bot API не разрешил скачать медиа file_id=%s: %s: %s",
+            file_id[:24], type(error).__name__, error,
+        )
+        return None
+
+
+async def _send_cached_media(bot, media_type, file_id=None, caption="", data=None):
+    """Отправляет сохранённые байты; если их нет, пробует обычный file_id."""
     chat = int(OWNER_ID)
     cap = html.escape(_clip(caption, 900)) if caption else None
+
+    upload = None
+    if data:
+        extension = {
+            "photo": ".jpg", "video": ".mp4", "voice": ".ogg",
+            "video_note": ".mp4", "audio": ".mp3", "document": ".bin",
+            "animation": ".mp4", "sticker": ".webp",
+        }.get(media_type, ".bin")
+        upload = BufferedInputFile(data, filename=f"saved_media{extension}")
+    target = upload if upload is not None else file_id
+    if target is None:
+        return False
+
     try:
         if media_type == "photo":
-            await bot.send_photo(chat, file_id, caption=cap)
+            await bot.send_photo(chat, target, caption=cap)
         elif media_type == "video":
-            await bot.send_video(chat, file_id, caption=cap)
+            await bot.send_video(chat, target, caption=cap)
         elif media_type == "voice":
-            await bot.send_voice(chat, file_id, caption=cap)
+            await bot.send_voice(chat, target, caption=cap)
         elif media_type == "video_note":
-            await bot.send_video_note(chat, file_id)
+            await bot.send_video_note(chat, target)
         elif media_type == "audio":
-            await bot.send_audio(chat, file_id, caption=cap)
+            await bot.send_audio(chat, target, caption=cap)
         elif media_type == "document":
-            await bot.send_document(chat, file_id, caption=cap)
+            await bot.send_document(chat, target, caption=cap)
         elif media_type == "animation":
-            await bot.send_animation(chat, file_id, caption=cap)
+            await bot.send_animation(chat, target, caption=cap)
         elif media_type == "sticker":
-            await bot.send_sticker(chat, file_id)
+            await bot.send_sticker(chat, target)
         else:
             return False
         return True
     except Exception as error:
-        logging.warning("Не удалось переслать медиа (%s): %s: %s", media_type, type(error).__name__, error)
+        logging.warning(
+            "Не удалось отправить медиа (%s, источник=%s): %s: %s",
+            media_type, "bytes" if data else "file_id",
+            type(error).__name__, error,
+        )
         return False
 
 
@@ -834,12 +927,14 @@ async def _flush_one_time(bot, key) -> None:
             await bot.send_message(int(OWNER_ID), header)
         except Exception:
             logging.exception("Не удалось отправить заголовок сохранённого медиа")
-        sent = await _send_cached_media(bot, item["media_type"], item["file_id"], item["caption"])
+        sent = await _send_cached_media(
+            bot, item["media_type"], item.get("file_id"), item["caption"], item.get("data")
+        )
         if not sent:
             try:
                 await bot.send_message(
                     int(OWNER_ID),
-                    "⚠️ Само вложение переслать не удалось (file_id мог устареть).",
+                    "⚠️ Вложение не удалось скачать или отправить. Если это SelfDestructingPhoto, Bot API может не предоставлять к нему доступ.",
                 )
             except Exception:
                 pass
@@ -914,15 +1009,25 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                         await bot.send_message(int(OWNER_ID), header)
                     except Exception:
                         logging.exception("Не удалось отправить заголовок")
+                    # Сначала ищем уже скачанные байты для этого исходного сообщения.
+                    cached_item = next(
+                        (
+                            item for item in _ONE_TIME_PENDING.get(_one_time_key(message), [])
+                            if item.get("message_id") == rt.message_id
+                        ),
+                        None,
+                    )
+                    media_bytes = cached_item.get("data") if cached_item else None
+                    if media_bytes is None:
+                        media_bytes = await _download_media_bytes(bot, file_id)
                     sent = await _send_cached_media(
-                        bot, media_type, file_id, rt.caption or ""
+                        bot, media_type, file_id, rt.caption or "", media_bytes
                     )
                     if not sent:
                         try:
                             await bot.send_message(
                                 int(OWNER_ID),
-                                "⚠️ Вложение не удалось переслать "
-                                "(file_id мог устареть).",
+                                "⚠️ Не удалось получить вложение через Bot API. Для SelfDestructingPhoto это может быть ограничением Telegram.",
                             )
                         except Exception:
                             pass
@@ -939,10 +1044,14 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
             media_type, file_id = "photo", message.photo[-1].file_id
         if file_id:
             name = message.from_user.full_name or message.chat.full_name or "Собеседник"
-            _ONE_TIME_PENDING.setdefault(_one_time_key(message), []).append(
+            # Скачиваем сразу при получении: позднее временное вложение может стать недоступным.
+            media_bytes = await _download_media_bytes(bot, file_id)
+            queue = _ONE_TIME_PENDING.setdefault(_one_time_key(message), [])
+            queue.append(
                 {
                     "media_type": media_type,
                     "file_id": file_id,
+                    "data": media_bytes,
                     "caption": message.caption or "",
                     "ts": time.time(),
                     "message_id": message.message_id,
@@ -953,11 +1062,15 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                     },
                 }
             )
+            # Защита от неограниченного роста RAM на один чат.
+            del queue[:-MAX_PENDING]
+            _trim_one_time_cache()
             logging.info(
-                "Медиа в очередь: chat_id=%s message_id=%s type=%s",
+                "Медиа в очередь: chat_id=%s message_id=%s type=%s bytes_cached=%s",
                 message.chat.id,
                 message.message_id,
                 media_type,
+                bool(media_bytes),
             )
 
     key = (message.business_connection_id, message.chat.id, message.message_id)
@@ -1046,7 +1159,7 @@ async def _on_deleted_business_messages(event, bot) -> None:
 
         if cached and cached.get("file_id"):
             sent = await _send_cached_media(
-                bot, cached["media_type"], cached["file_id"], cached.get("caption", "")
+                bot, cached["media_type"], cached["file_id"], cached.get("caption", ""), cached.get("data")
             )
             if not sent:
                 try:
