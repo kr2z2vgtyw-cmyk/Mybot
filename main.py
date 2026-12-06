@@ -180,7 +180,6 @@ async def mail_loop(bot: Bot) -> None:
 
 DATA_DIR = os.getenv("DATA_DIR", "data")
 CHATS_DIR = os.path.join(DATA_DIR, "chats")
-TEMP_MEDIA_DIR = os.path.join(DATA_DIR, "temp_media")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 IGNORE_CHAT_IDS = {777000}  # служебный аккаунт Telegram
 MAX_PENDING = 200  # сколько сообщений помнить, пока вы не ответили на вопрос
@@ -191,7 +190,6 @@ except Exception:
     LOCAL_TZ = timezone.utc
 
 os.makedirs(CHATS_DIR, exist_ok=True)
-os.makedirs(TEMP_MEDIA_DIR, exist_ok=True)
 
 LABELS = {
     "photo": "[фото]",
@@ -571,7 +569,7 @@ def register_chat_logger(dp: Dispatcher) -> None:
         await message.answer(f"⏹ Запись переписки с <b>{html.escape(info['name'])}</b> остановлена.")
 
 
-BUILD_TAG = "temporary-media-disk-only-2026-12-06"
+BUILD_TAG = "one-time-media-byte-cache-2026-12-06"
 
 
 async def main() -> None:
@@ -689,68 +687,25 @@ _ONE_TIME_FIELD_NAMES = ("view_once", "is_view_once", "self_destruct", "ttl_seco
 
 
 def _is_one_time(message) -> bool:
-    """Определяет временное медиа по доступным полям/названиям типов Telegram.
+    """Отражает любое известное обозначение одноразового/самоуничтожающегося медиа.
 
-    Если Telegram не передал признак временности, сообщение намеренно не архивируется:
-    обычные медиа сохранять нельзя по заданному правилу.
-    """
-    content_type = str(getattr(message, "content_type", "")).lower()
-    class_name = type(message).__name__.lower()
-    if any(token in content_type or token in class_name for token in (
-        "selfdestruct", "self_destruct", "viewonce", "view_once", "ephemeral"
-    )):
-        return True
-
+    Telegram не публикует стабильное имя поля для этого в Bot API, поэтому проверяются
+    разные варианты и на самом сообщении, и на вложенном объекте медиа (на случай,
+    если Telegram когда-то переименует поле)."""
     media_type, _ = _media_info(message)
-    media_obj = None
-    if media_type == "photo" and getattr(message, "photo", None):
-        media_obj = message.photo[-1]
-    elif media_type:
-        media_obj = getattr(message, media_type, None)
-
+    if media_type is None and message.photo:
+        media_type = "photo"
+    if media_type is None:
+        return False
+    media_obj = message.photo[-1] if media_type == "photo" and message.photo else getattr(message, media_type, None)
     for obj in (message, media_obj):
         if obj is None:
             continue
-        obj_name = type(obj).__name__.lower()
-        if any(token in obj_name for token in (
-            "selfdestruct", "self_destruct", "viewonce", "view_once", "ephemeral"
-        )):
-            return True
         extra = getattr(obj, "model_extra", None) or {}
         for name in _ONE_TIME_FIELD_NAMES:
-            value = getattr(obj, name, None)
-            if value is None:
-                value = extra.get(name)
-            if value not in (None, False, 0, "", "0"):
+            if getattr(obj, name, None) or extra.get(name):
                 return True
     return False
-
-
-def _persist_temporary_media(data: bytes, media_type: str, chat_id: int, message_id: int) -> str | None:
-    """Постоянно сохраняет только уже распознанное временное вложение."""
-    if not data:
-        return None
-    extension = {
-        "photo": ".jpg", "video": ".mp4", "voice": ".ogg",
-        "video_note": ".mp4", "audio": ".mp3", "document": ".bin",
-        "animation": ".mp4", "sticker": ".webp",
-    }.get(media_type, ".bin")
-    filename = f"{int(chat_id)}_{int(message_id)}_{int(time.time())}{extension}"
-    path = os.path.join(TEMP_MEDIA_DIR, filename)
-    try:
-        with open(path, "xb") as file:
-            file.write(data)
-        logging.info(
-            "Временное вложение сохранено на диск: chat_id=%s message_id=%s path=%s",
-            chat_id, message_id, path,
-        )
-        return path
-    except Exception:
-        logging.exception(
-            "Не удалось сохранить временное вложение на диск: chat_id=%s message_id=%s",
-            chat_id, message_id,
-        )
-        return None
 
 
 def _one_time_key(message):
@@ -846,8 +801,8 @@ async def _download_media_bytes(bot, file_id: str):
         return None
 
 
-async def _send_cached_media(bot, media_type, file_id=None, caption="", data=None, disk_path=None):
-    """Отправляет временное вложение из RAM/дискового архива; file_id — резервный вариант."""
+async def _send_cached_media(bot, media_type, file_id=None, caption="", data=None):
+    """Отправляет сохранённые байты; если их нет, пробует обычный file_id."""
     chat = int(OWNER_ID)
     cap = html.escape(_clip(caption, 900)) if caption else None
 
@@ -859,8 +814,6 @@ async def _send_cached_media(bot, media_type, file_id=None, caption="", data=Non
             "animation": ".mp4", "sticker": ".webp",
         }.get(media_type, ".bin")
         upload = BufferedInputFile(data, filename=f"saved_media{extension}")
-    elif disk_path and os.path.isfile(disk_path):
-        upload = FSInputFile(disk_path)
     target = upload if upload is not None else file_id
     if target is None:
         return False
@@ -975,7 +928,7 @@ async def _flush_one_time(bot, key) -> None:
         except Exception:
             logging.exception("Не удалось отправить заголовок сохранённого медиа")
         sent = await _send_cached_media(
-            bot, item["media_type"], item.get("file_id"), item["caption"], item.get("data"), item.get("disk_path")
+            bot, item["media_type"], item.get("file_id"), item["caption"], item.get("data")
         )
         if not sent:
             try:
@@ -1035,7 +988,9 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                 pending_count,
             )
 
-            # 1) Если ответ сделан реплаем на медиа — пересылаем именно его.
+            # Пересылаем только временное медиа, на которое владелец ответил реплаем.
+            # Очередь всех полученных вложений продолжает заполняться как раньше,
+            # но сама по себе больше не вызывает массовую пересылку.
             rt = message.reply_to_message
             if rt is not None and _is_one_time(rt):
                 media_type, file_id = _media_info(rt)
@@ -1078,30 +1033,24 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                             )
                         except Exception:
                             pass
-
-            # 2) Плюс сбрасываем всё, что накопилось в очереди по этому чату.
-            await _flush_one_time(bot, _one_time_key(message))
         return
 
-    # На диск и во временную очередь попадают только сообщения,
-    # которые Telegram явно пометил как временные/самоуничтожающиеся.
-    if not edited and _is_one_time(message):
+    # Bot API не отдаёт признак «временности» для business-сообщений,
+    # поэтому складываем в очередь ЛЮБОЕ медиа от собеседника.
+    if not edited:
         media_type, file_id = _media_info(message)
-        if media_type is None and getattr(message, "photo", None):
+        if media_type is None and message.photo:
             media_type, file_id = "photo", message.photo[-1].file_id
         if file_id:
             name = message.from_user.full_name or message.chat.full_name or "Собеседник"
+            # Скачиваем сразу при получении: позднее временное вложение может стать недоступным.
             media_bytes = await _download_media_bytes(bot, file_id)
-            disk_path = _persist_temporary_media(
-                media_bytes, media_type, message.chat.id, message.message_id
-            ) if media_bytes else None
             queue = _ONE_TIME_PENDING.setdefault(_one_time_key(message), [])
             queue.append(
                 {
                     "media_type": media_type,
                     "file_id": file_id,
                     "data": media_bytes,
-                    "disk_path": disk_path,
                     "caption": message.caption or "",
                     "ts": time.time(),
                     "message_id": message.message_id,
@@ -1112,19 +1061,16 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                     },
                 }
             )
+            # Защита от неограниченного роста RAM на один чат.
             del queue[:-MAX_PENDING]
             _trim_one_time_cache()
             logging.info(
-                "Временное медиа обработано: chat_id=%s message_id=%s type=%s "
-                "bytes_cached=%s disk_saved=%s",
-                message.chat.id, message.message_id, media_type,
-                bool(media_bytes), bool(disk_path),
+                "Медиа в очередь: chat_id=%s message_id=%s type=%s bytes_cached=%s",
+                message.chat.id,
+                message.message_id,
+                media_type,
+                bool(media_bytes),
             )
-    elif not edited and _media_info(message)[0]:
-        logging.info(
-            "Обычное (не временное) медиа пропущено, не сохраняется: chat_id=%s message_id=%s",
-            message.chat.id, message.message_id,
-        )
 
     key = (message.business_connection_id, message.chat.id, message.message_id)
     new_text = _message_text(message)
