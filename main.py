@@ -212,12 +212,18 @@ def load_state() -> dict:
         with open(STATE_FILE, encoding="utf-8") as f:
             data = json.load(f)
         data.setdefault("chats", {})
+        # Старые записи: «не пишу» без файла переписки = на вопрос ответили «Нет» -> скрываем
+        for cid, info in data["chats"].items():
+            if info.get("status") == "off":
+                path = os.path.join(CHATS_DIR, info.get("file", ""))
+                if not info.get("file") or not os.path.exists(path):
+                    info["status"] = "declined"
         return data
     except Exception:
         return {"chats": {}}
 
 
-state = load_state()  # chats: {chat_id: {name, username, status: pending|on|off, file}}
+state = load_state()  # chats: {chat_id: {name, username, status: pending|on|off|declined, file}}
 pending: dict = {}  # chat_id -> строки, пока владелец не ответил «да/нет»
 conn_cache: dict = {}  # business_connection_id -> принадлежит ли владельцу
 
@@ -270,13 +276,20 @@ def write_line(chat_id: str, line: str) -> None:
         f.write(line + "\n")
 
 
-def set_recording(chat_id: str, on: bool) -> None:
-    state["chats"][chat_id]["status"] = "on" if on else "off"
+def set_recording(chat_id: str, on: bool, hide: bool = False) -> None:
+    """on=True — писать; on=False — остановить (чат остаётся в меню);
+    hide=True — не писать и скрыть из меню («Нет» или 🗑)."""
+    state["chats"][chat_id]["status"] = "on" if on else ("declined" if hide else "off")
     lines = pending.pop(chat_id, [])
     if on:
         for line in lines:
             write_line(chat_id, line)
     save_state()
+
+
+def visible_chats() -> list:
+    """Только те, кого вы записываете (или записывали и поставили на паузу)."""
+    return [(cid, info) for cid, info in state["chats"].items() if info.get("status") in ("on", "off")][-50:]
 
 
 def is_owner(message: Message) -> bool:
@@ -420,25 +433,26 @@ async def handle_business_message(m: Message, bot: Bot, edited: bool) -> None:
 
 
 def chats_text() -> str:
-    if not state["chats"]:
+    if not visible_chats():
         return (
-            "Пока нет ни одного чата. Они появятся здесь, когда вам напишет человек "
-            "(должен быть подключён Telegram Business)."
+            "Пока нет ни одного чата с записью. Они появятся здесь, когда вам напишет человек "
+            "и вы ответите «Да, записывать» (должен быть подключён Telegram Business)."
         )
-    lines = ["Ваши чаты. Нажмите на кнопку, чтобы включить или выключить запись. 📥 — скачать файл (после скачивания он удалится с сервера).\n"]
-    for chat_id, info in list(state["chats"].items())[-50:]:
-        mark = {"on": "🔴 пишу", "off": "⚪ не пишу", "pending": "❓ ждёт ответа"}.get(info["status"], "")
+    lines = ["Ваши чаты. Нажмите на кнопку, чтобы включить или выключить запись. 📥 — скачать файл (после скачивания он удалится с сервера). 🗑 — убрать чат из меню.\n"]
+    for chat_id, info in visible_chats():
+        mark = {"on": "🔴 пишу", "off": "⚪ не пишу"}.get(info["status"], "")
         lines.append(f"• {html.escape(info['name'])} — <code>{chat_id}</code> — {mark}")
     return "\n".join(lines)
 
 
 def chats_keyboard() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    for chat_id, info in list(state["chats"].items())[-50:]:
+    for chat_id, info in visible_chats():
         title = ("⏹ Остановить" if info["status"] == "on" else "▶️ Записывать") + f": {info['name']}"
         kb.row(
             InlineKeyboardButton(text=title[:50], callback_data=f"tog:{chat_id}"),
             InlineKeyboardButton(text="📥", callback_data=f"exp:{chat_id}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"del:{chat_id}"),
         )
     return kb.as_markup()
 
@@ -481,7 +495,7 @@ def register_chat_logger(dp: Dispatcher) -> None:
             set_recording(chat_id, True)
             text = f"✅ Записываю переписку с <b>{name}</b>.\nОстановить: /chats"
         else:
-            set_recording(chat_id, False)
+            set_recording(chat_id, False, hide=True)
             text = f"🚫 Не записываю переписку с <b>{name}</b>. Больше не буду спрашивать.\nВключить вручную: /chats"
         try:
             await c.message.edit_text(text)
@@ -507,6 +521,22 @@ def register_chat_logger(dp: Dispatcher) -> None:
             pass
         await c.answer("Запись включена" if turn_on else "Запись выключена")
 
+    @dp.callback_query(F.data.startswith("del:"))
+    async def on_delete(c: CallbackQuery):
+        if str(c.from_user.id) != OWNER_ID:
+            await c.answer()
+            return
+        chat_id = c.data.split(":", 1)[1]
+        if chat_id not in state["chats"]:
+            await c.answer("Чат не найден", show_alert=True)
+            return
+        set_recording(chat_id, False, hide=True)
+        try:
+            await c.message.edit_text(chats_text(), reply_markup=chats_keyboard() if visible_chats() else None)
+        except Exception:
+            pass
+        await c.answer("Убрано из меню")
+
     @dp.callback_query(F.data.startswith("exp:"))
     async def on_export(c: CallbackQuery, bot: Bot):
         if str(c.from_user.id) != OWNER_ID:
@@ -520,7 +550,7 @@ def register_chat_logger(dp: Dispatcher) -> None:
     async def cmd_chats(message: Message):
         if not is_owner(message):
             return
-        await message.answer(chats_text(), reply_markup=chats_keyboard() if state["chats"] else None)
+        await message.answer(chats_text(), reply_markup=chats_keyboard() if visible_chats() else None)
 
     @dp.message(Command("record"))
     async def cmd_record(message: Message, command: CommandObject):
@@ -530,7 +560,7 @@ def register_chat_logger(dp: Dispatcher) -> None:
         if not arg:
             await message.answer(
                 "Выберите чат кнопкой ниже или напишите: /record ID_чата\n\n" + chats_text(),
-                reply_markup=chats_keyboard() if state["chats"] else None,
+                reply_markup=chats_keyboard() if visible_chats() else None,
             )
             return
         if not arg.isdigit():
@@ -551,7 +581,7 @@ def register_chat_logger(dp: Dispatcher) -> None:
         if arg not in state["chats"]:
             await message.answer(
                 "Нажмите 📥 рядом с нужным чатом или напишите: /download ID_чата\n\n" + chats_text(),
-                reply_markup=chats_keyboard() if state["chats"] else None,
+                reply_markup=chats_keyboard() if visible_chats() else None,
             )
             return
         await download_chat(bot, arg)
