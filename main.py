@@ -678,33 +678,49 @@ def _message_text(message):
 _MEDIA_TYPES = ("video", "voice", "video_note", "audio", "document", "sticker", "animation")
 
 # Очередь «несохранённых» одноразовых медиа: (business_connection_id, chat_id) -> список items.
-# Телеграм не документирует явный флаг одноразовости в Bot API, поэтому его ищут
-# по всем известным именам полей — так же защитно, как это делают похожие открытые боты
-# (например vestige-bot, core.telegram.org/bots/api#businessconnection).
+# В очередь помещаются все медиа для сохранения байтов заранее.
+# При ответе отправляется только медиа с признаком has_protected_content
+# (такой подход использует открытая реализация DialogSpyBot).
 _ONE_TIME_PENDING = {}
 _ONE_TIME_TTL_SECONDS = float(os.getenv("ONE_TIME_TTL_HOURS", "24")) * 3600
 _ONE_TIME_FIELD_NAMES = ("view_once", "is_view_once", "self_destruct", "ttl_seconds", "ttl_period")
 
 
 def _is_one_time(message) -> bool:
-    """Отражает любое известное обозначение одноразового/самоуничтожающегося медиа.
+    """Распознаёт одноразовое медиа по признакам, доступным через Telegram Bot API.
 
-    Telegram не публикует стабильное имя поля для этого в Bot API, поэтому проверяются
-    разные варианты и на самом сообщении, и на вложенном объекте медиа (на случай,
-    если Telegram когда-то переименует поле)."""
+    Совместимо с подходом открытого проекта DialogSpyBot: он проверяет
+    has_protected_content у сообщения, на которое ответил владелец.
+    Дополнительно оставлены возможные TTL/view-once поля на будущее.
+    """
     media_type, _ = _media_info(message)
-    if media_type is None and message.photo:
+    if media_type is None and getattr(message, "photo", None):
         media_type = "photo"
     if media_type is None:
         return False
-    media_obj = message.photo[-1] if media_type == "photo" and message.photo else getattr(message, media_type, None)
+
+    media_obj = (
+        message.photo[-1]
+        if media_type == "photo" and getattr(message, "photo", None)
+        else getattr(message, media_type, None)
+    )
+
+    # Основной признак, который использует открытая реализация DialogSpyBot.
+    # Проверяем как само сообщение, так и вложение на случай различий схемы.
     for obj in (message, media_obj):
         if obj is None:
             continue
+        if bool(getattr(obj, "has_protected_content", False)):
+            return True
         extra = getattr(obj, "model_extra", None) or {}
+        if bool(extra.get("has_protected_content")):
+            return True
+
+        # Дополнительные варианты, если Telegram начнёт отдавать TTL явно.
         for name in _ONE_TIME_FIELD_NAMES:
             if getattr(obj, name, None) or extra.get(name):
                 return True
+
     return False
 
 
@@ -1035,8 +1051,8 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
                             pass
         return
 
-    # Bot API не отдаёт признак «временности» для business-сообщений,
-    # поэтому складываем в очередь ЛЮБОЕ медиа от собеседника.
+    # Сохраняем в кэш ЛЮБОЕ медиа от собеседника.
+    # Само по себе попадание в кэш НЕ означает, что оно будет переслано.
     if not edited:
         media_type, file_id = _media_info(message)
         if media_type is None and message.photo:
