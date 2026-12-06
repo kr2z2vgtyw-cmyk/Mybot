@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import socket
+import time
 from datetime import timezone
 from email import message_from_bytes, policy
 from zoneinfo import ZoneInfo
@@ -606,6 +607,8 @@ async def main() -> None:
     else:
         logging.warning("Не заданы OWNER_ID / YANDEX_EMAIL / YANDEX_APP_PASSWORD: пересылка писем отключена")
 
+    asyncio.create_task(_one_time_cleanup_loop())
+
     # Явно запрашиваем все используемые типы обновлений Telegram Business.
     # Без этого Telegram может продолжить использовать старый набор allowed_updates,
     # в котором отсутствуют события редактирования и удаления.
@@ -655,6 +658,90 @@ def _message_text(message):
     return labels.get(content_type, f"[{content_type}]")
 
 
+_MEDIA_TYPES = ("video", "voice", "video_note", "audio", "document", "sticker", "animation")
+
+# Очередь «несохранённых» одноразовых медиа: (business_connection_id, chat_id) -> список items.
+# Телеграм не документирует явный флаг одноразовости в Bot API, поэтому его ищут
+# по всем известным именам полей — так же защитно, как это делают похожие открытые боты
+# (например vestige-bot, core.telegram.org/bots/api#businessconnection).
+_ONE_TIME_PENDING = {}
+_ONE_TIME_TTL_SECONDS = float(os.getenv("ONE_TIME_TTL_HOURS", "24")) * 3600
+_ONE_TIME_FIELD_NAMES = ("view_once", "is_view_once", "self_destruct", "ttl_seconds", "ttl_period")
+
+
+def _is_one_time(message) -> bool:
+    """Отражает любое известное обозначение одноразового/самоуничтожающегося медиа.
+
+    Telegram не публикует стабильное имя поля для этого в Bot API, поэтому проверяются
+    разные варианты и на самом сообщении, и на вложенном объекте медиа (на случай,
+    если Telegram когда-то переименует поле)."""
+    media_type, _ = _media_info(message)
+    if media_type is None and message.photo:
+        media_type = "photo"
+    if media_type is None:
+        return False
+    media_obj = message.photo[-1] if media_type == "photo" and message.photo else getattr(message, media_type, None)
+    for obj in (message, media_obj):
+        if obj is None:
+            continue
+        extra = getattr(obj, "model_extra", None) or {}
+        for name in _ONE_TIME_FIELD_NAMES:
+            if getattr(obj, name, None) or extra.get(name):
+                return True
+    return False
+
+
+def _one_time_key(message):
+    return (message.business_connection_id, message.chat.id)
+
+
+def _pop_one_time(key):
+    now = time.time()
+    items = [it for it in _ONE_TIME_PENDING.pop(key, []) if now - it["ts"] <= _ONE_TIME_TTL_SECONDS]
+    return items
+
+
+def _media_info(message):
+    """Возвращает (тип, file_id) для медиа-сообщения или (None, None)."""
+    content_type = getattr(message.content_type, "value", str(message.content_type))
+    if content_type == "photo" and message.photo:
+        return "photo", message.photo[-1].file_id
+    if content_type in _MEDIA_TYPES:
+        obj = getattr(message, content_type, None)
+        if obj is not None:
+            return content_type, obj.file_id
+    return None, None
+
+
+async def _send_cached_media(bot, media_type, file_id, caption=""):
+    """Пересылает владельцу сохранённое медиа по file_id. Возвращает True/False."""
+    chat = int(OWNER_ID)
+    cap = html.escape(_clip(caption, 900)) if caption else None
+    try:
+        if media_type == "photo":
+            await bot.send_photo(chat, file_id, caption=cap)
+        elif media_type == "video":
+            await bot.send_video(chat, file_id, caption=cap)
+        elif media_type == "voice":
+            await bot.send_voice(chat, file_id, caption=cap)
+        elif media_type == "video_note":
+            await bot.send_video_note(chat, file_id)
+        elif media_type == "audio":
+            await bot.send_audio(chat, file_id, caption=cap)
+        elif media_type == "document":
+            await bot.send_document(chat, file_id, caption=cap)
+        elif media_type == "animation":
+            await bot.send_animation(chat, file_id, caption=cap)
+        elif media_type == "sticker":
+            await bot.send_sticker(chat, file_id)
+        else:
+            return False
+        return True
+    except Exception as error:
+        logging.warning("Не удалось переслать медиа (%s): %s: %s", media_type, type(error).__name__, error)
+        return False
+
+
 def _cache_message(message):
     key = (message.business_connection_id, message.chat.id, message.message_id)
     user = message.from_user
@@ -664,6 +751,10 @@ def _cache_message(message):
         "user_id": user.id if user else message.chat.id,
         "text": _message_text(message),
     }
+    media_type, file_id = _media_info(message)
+    sender["media_type"] = media_type
+    sender["file_id"] = file_id
+    sender["caption"] = message.caption or ""
     _MESSAGE_CACHE[key] = sender
     if len(_MESSAGE_CACHE) > _MESSAGE_CACHE_LIMIT:
         # Удаляем самые ранние записи; словари сохраняют порядок добавления.
@@ -672,7 +763,13 @@ def _cache_message(message):
     return key
 
 
-def _sender_header(sender, verb):
+def _clip(text, limit=1500):
+    # Лимит Telegram — 4096 символов на всё сообщение (Old + New + заголовок).
+    text = text or ""
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _format_sender(sender):
     name = html.escape(sender["name"])
     username = sender.get("username")
     user_id = sender.get("user_id")
@@ -682,7 +779,11 @@ def _sender_header(sender, verb):
         visible = name
     if user_id:
         visible = f'<a href="tg://user?id={int(user_id)}">{visible}</a> <code>[{int(user_id)}]</code>'
-    return f"{visible} {verb} сообщение:"
+    return visible
+
+
+def _sender_header(sender, verb):
+    return f"{_format_sender(sender)} {verb} сообщение:"
 
 
 async def _footer(bot):
@@ -696,20 +797,98 @@ async def _footer(bot):
     return f"\n\n@{html.escape(_BOT_USERNAME)}" if _BOT_USERNAME else ""
 
 
+async def _one_time_cleanup_loop() -> None:
+    """Раз в 10 минут убирает из очереди то, на что не ответили за ONE_TIME_TTL_HOURS."""
+    while True:
+        await asyncio.sleep(600)
+        now = time.time()
+        for key in list(_ONE_TIME_PENDING):
+            kept = [it for it in _ONE_TIME_PENDING[key] if now - it["ts"] <= _ONE_TIME_TTL_SECONDS]
+            if kept:
+                _ONE_TIME_PENDING[key] = kept
+            else:
+                _ONE_TIME_PENDING.pop(key, None)
+
+
+async def _flush_one_time(bot, key) -> None:
+    """Отправляет владельцу всё, что накопилось как одноразовое медиа в этом чате."""
+    items = _pop_one_time(key)
+    for item in items:
+        header = f"{_format_sender(item['sender'])} отправил(а) временное сообщение, сохраняю его:"
+        try:
+            await bot.send_message(int(OWNER_ID), header)
+        except Exception:
+            logging.exception("Не удалось отправить заголовок сохранённого медиа")
+        sent = await _send_cached_media(bot, item["media_type"], item["file_id"], item["caption"])
+        if not sent:
+            try:
+                await bot.send_message(
+                    int(OWNER_ID),
+                    "⚠️ Само вложение переслать не удалось (file_id мог устареть).",
+                )
+            except Exception:
+                pass
+
+
 async def _handle_business_message_with_mirror(message, bot, edited: bool) -> None:
+    logging.info(
+        "Business update: edited=%s chat_id=%s message_id=%s from=%s",
+        edited,
+        message.chat.id,
+        message.message_id,
+        message.from_user.id if message.from_user else None,
+    )
+
     # Сначала выполняется вся исходная логика main(4).py.
-    await _original_handle_business_message(message, bot, edited)
+    # Ошибка в ней не должна блокировать уведомления о правках.
+    try:
+        await _original_handle_business_message(message, bot, edited)
+    except Exception:
+        logging.exception("Ошибка в исходном обработчике business-сообщения")
 
     if not OWNER_ID:
         return
     if message.chat.type != "private" or message.chat.id in IGNORE_CHAT_IDS:
         return
     if not await is_owner_connection(bot, message.business_connection_id):
+        logging.info("Пропуск: подключение не принадлежит владельцу")
         return
     if message.from_user is None or message.from_user.is_bot:
+        logging.info("Пропуск: отправитель отсутствует или бот")
         return
+
     if str(message.from_user.id) == str(OWNER_ID):
+        # Это не правки собеседника, но именно так срабатывает сохранение одноразовых
+        # медиа: любое ваше сообщение в этом чате «вытаскивает» то, что накопилось.
+        if not edited:
+            await _flush_one_time(bot, _one_time_key(message))
         return
+
+    if not edited and _is_one_time(message):
+        media_type, file_id = _media_info(message)
+        if media_type is None and message.photo:
+            media_type, file_id = "photo", message.photo[-1].file_id
+        if file_id:
+            name = message.from_user.full_name or message.chat.full_name or "Собеседник"
+            _ONE_TIME_PENDING.setdefault(_one_time_key(message), []).append(
+                {
+                    "media_type": media_type,
+                    "file_id": file_id,
+                    "caption": message.caption or "",
+                    "ts": time.time(),
+                    "sender": {
+                        "name": name,
+                        "username": message.from_user.username,
+                        "user_id": message.from_user.id,
+                    },
+                }
+            )
+            logging.info(
+                "Одноразовое медиа поймано: chat_id=%s message_id=%s type=%s",
+                message.chat.id,
+                message.message_id,
+                media_type,
+            )
 
     key = (message.business_connection_id, message.chat.id, message.message_id)
     new_text = _message_text(message)
@@ -734,13 +913,18 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
     text = (
         _sender_header(sender, "изменил(а)") +
         "\n\n<b>Old:</b>\n"
-        f"<blockquote>{html.escape(old_text)}</blockquote>"
+        f"<blockquote>{html.escape(_clip(old_text))}</blockquote>"
         "\n\n<b>New:</b>\n"
-        f"<blockquote>{html.escape(new_text)}</blockquote>"
+        f"<blockquote>{html.escape(_clip(new_text))}</blockquote>"
         + await _footer(bot)
     )
     try:
-        await bot.send_message(int(OWNER_ID), text)
+        try:
+            await bot.send_message(int(OWNER_ID), text)
+        except Exception as html_error:
+            logging.warning("Отправка с HTML не удалась (%s), пробую без разметки", html_error)
+            plain = re.sub(r"<[^>]+>", "", html.unescape(text))[:MAX_LEN]
+            await bot.send_message(int(OWNER_ID), plain, parse_mode=None)
         logging.info(
             "Business edit notification sent: chat_id=%s message_id=%s",
             message.chat.id,
@@ -767,7 +951,7 @@ async def _on_deleted_business_messages(event, bot) -> None:
             sender = cached
             text = (
                 _sender_header(sender, "удалил(а)") +
-                "\n\n<blockquote>" + html.escape(cached["text"]) + "</blockquote>"
+                "\n\n<blockquote>" + html.escape(_clip(cached["text"])) + "</blockquote>"
                 + await _footer(bot)
             )
         else:
@@ -789,6 +973,19 @@ async def _on_deleted_business_messages(event, bot) -> None:
                 type(error).__name__,
                 error,
             )
+
+        if cached and cached.get("file_id"):
+            sent = await _send_cached_media(
+                bot, cached["media_type"], cached["file_id"], cached.get("caption", "")
+            )
+            if not sent:
+                try:
+                    await bot.send_message(
+                        int(OWNER_ID),
+                        "⚠️ Само вложение переслать не удалось (возможно, оно одноразовое или недоступно).",
+                    )
+                except Exception:
+                    pass
 
 
 def _register_chat_logger_with_mirror(dp) -> None:
