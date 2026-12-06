@@ -864,6 +864,19 @@ async def _handle_business_message_with_mirror(message, bot, edited: bool) -> No
             await _flush_one_time(bot, _one_time_key(message))
         return
 
+    if not edited:
+        media_type, file_id = _media_info(message)
+        if media_type is None and message.photo:
+            media_type, file_id = "photo", message.photo[-1].file_id
+        if media_type:
+            # Временная диагностика: смотрим, что реально приходит для медиа-сообщений,
+            # включая возможные признаки одноразовости. Уберите этот лог, когда разберёмся.
+            try:
+                dump = message.model_dump(exclude_none=True)
+            except Exception:
+                dump = "<не удалось сериализовать>"
+            logging.info("RAW медиа-сообщение (для диагностики): %s", dump)
+
     if not edited and _is_one_time(message):
         media_type, file_id = _media_info(message)
         if media_type is None and message.photo:
